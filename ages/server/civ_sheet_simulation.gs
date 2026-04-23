@@ -1,8 +1,8 @@
 /**
- * Arcanorum Ages - Google Sheets Civilization-like WEGO simulation.
+ * Arcanorum Ages - Google Sheets WEGO simulation core.
  *
- * Один named range NR_DB хранит все сущности по колонкам (A:K),
- * каждая ячейка = JSON-объект.
+ * Вся БД хранится в одном named range: NR_DB
+ * Колонки A:K = разные коллекции, каждая ячейка = JSON entity ({id,type,...}).
  */
 
 const NR_DB_NAME = 'NR_DB';
@@ -31,13 +31,17 @@ const TERRAIN_ALLOWED_FOR_DISTRICT = {
   INDUSTRIAL_ZONE: ['PLAINS', 'GRASSLAND', 'DESERT', 'TUNDRA'],
 };
 
-/** Runtime-контекст для функций без db-параметра по ТЗ. */
+/**
+ * Глобальный runtime-контекст:
+ * - active DB
+ * - in-memory индексы по коллекциям
+ */
 const RuntimeContext = {
   db: null,
-  byTypeAndId: null,
+  byCollectionAndId: null,
 };
 
-/** ---------- Общие утилиты ---------- */
+/** -------------------- UTIL -------------------- */
 
 function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -51,38 +55,25 @@ function safeParseJSON(raw, fallback) {
   }
 }
 
-function entityColumnByType(type) {
-  const map = {
-    Meta: 'meta',
-    Rule: 'rules',
-    Player: 'players',
-    City: 'cities',
-    Unit: 'units',
-    Tile: 'tiles',
-    District: 'districts',
-    Building: 'buildings',
-    Order: 'orders',
-    Report: 'reports',
-    Index: 'indexes',
-  };
-  return map[type] || null;
-}
-
 function setCurrentDB(db) {
   RuntimeContext.db = db;
-  RuntimeContext.byTypeAndId = null;
+  RuntimeContext.byCollectionAndId = null;
 }
 
-/** ---------- PART 1. DB LAYER ---------- */
+function getOrderPayload(order) {
+  return order && order.payload ? order.payload : {};
+}
 
-/**
- * Считывает весь NR_DB одним getValues(), парсит JSON по колонкам.
- */
+function currentTurn(db) {
+  const metaTurn = (db.meta || []).find((m) => m.id === 'META_TURN');
+  return metaTurn ? Number(metaTurn.turn || 0) : 0;
+}
+
+/** -------------------- PART 1. DB LAYER -------------------- */
+
 function loadDB() {
   const range = SpreadsheetApp.getActive().getRangeByName(NR_DB_NAME);
-  if (!range) {
-    throw new Error('Named range NR_DB not found.');
-  }
+  if (!range) throw new Error('Named range NR_DB not found.');
 
   const values = range.getValues();
   const db = {
@@ -123,28 +114,20 @@ function readColumnCell(row, colIndex, targetArray) {
   const obj = typeof raw === 'string' ? safeParseJSON(raw, null) : raw;
   if (!obj) return;
 
+  // Единый entity contract обязателен для ВСЕХ колонок, включая META/RULES/INDEXES.
   if (!obj.id || !obj.type) {
-    throw new Error('Invalid entity in NR_DB: each entity must have id and type.');
+    throw new Error('Invalid NR_DB entity: each JSON object must contain id and type.');
   }
   targetArray.push(obj);
 }
 
-/**
- * Сохранение db обратно в NR_DB через writeDB.
- */
 function saveDB(db) {
   writeDB(db);
 }
 
-/**
- * Полная запись БД в named range одним setValues().
- * Минимизируем операции: 1 read + 1 write.
- */
 function writeDB(db) {
   const range = SpreadsheetApp.getActive().getRangeByName(NR_DB_NAME);
-  if (!range) {
-    throw new Error('Named range NR_DB not found.');
-  }
+  if (!range) throw new Error('Named range NR_DB not found.');
 
   const rowsCount = range.getNumRows();
   const colsCount = range.getNumColumns();
@@ -164,7 +147,7 @@ function writeDB(db) {
   );
 
   if (maxLogicalRows > rowsCount) {
-    throw new Error('NR_DB range is too small. Increase named range rows.');
+    throw new Error('NR_DB named range is too small. Increase row count.');
   }
 
   const values = Array.from({ length: rowsCount }, () => Array(colsCount).fill(''));
@@ -190,143 +173,191 @@ function writeColumn(values, colIndex, entities) {
   }
 }
 
-/** ---------- PART 2. INDEXES ---------- */
+/** -------------------- PART 2. INDEXES -------------------- */
 
-/**
- * Строит in-memory индексы и сохраняет их snapshot в db.indexes.
- */
 function buildIndexes(db) {
-  const byTypeAndId = {};
+  const byCollectionAndId = {};
 
   Object.keys(DB_COLUMNS).forEach((collectionName) => {
     const arr = db[collectionName] || [];
-    byTypeAndId[collectionName] = {};
+    byCollectionAndId[collectionName] = {};
     for (let i = 0; i < arr.length; i++) {
-      const entity = arr[i];
-      byTypeAndId[collectionName][entity.id] = i;
+      byCollectionAndId[collectionName][arr[i].id] = i;
     }
   });
 
-  RuntimeContext.byTypeAndId = byTypeAndId;
+  RuntimeContext.byCollectionAndId = byCollectionAndId;
 
-  db.indexes = Object.keys(byTypeAndId).map((collectionName) => ({
+  // Snapshot индексов в колонку INDEXES (для диагностики/дебага).
+  db.indexes = Object.keys(byCollectionAndId).map((collectionName) => ({
     id: `IDX_${collectionName.toUpperCase()}`,
     type: 'Index',
     collection: collectionName,
-    map: byTypeAndId[collectionName],
+    map: byCollectionAndId[collectionName],
     updatedAt: new Date().toISOString(),
   }));
 
-  return byTypeAndId;
+  return byCollectionAndId;
 }
 
-/**
- * Возвращает сущность по типу коллекции (например, 'cities') и id.
- */
-function getById(type, id) {
-  if (!RuntimeContext.db || !RuntimeContext.byTypeAndId) {
-    throw new Error('Indexes not initialized. Call setCurrentDB + buildIndexes first.');
+function getById(collection, id) {
+  if (!RuntimeContext.db || !RuntimeContext.byCollectionAndId) {
+    throw new Error('Indexes are not initialized. Call setCurrentDB() and buildIndexes() first.');
   }
 
-  const collection = RuntimeContext.db[type];
-  const idx = RuntimeContext.byTypeAndId[type] && RuntimeContext.byTypeAndId[type][id];
-  if (collection == null || idx == null) return null;
-  return collection[idx] || null;
+  const arr = RuntimeContext.db[collection];
+  const idxMap = RuntimeContext.byCollectionAndId[collection];
+  if (!arr || !idxMap) return null;
+
+  const idx = idxMap[id];
+  if (idx == null) return null;
+  return arr[idx] || null;
 }
 
-/**
- * Обновляет/добавляет сущность в соответствующую коллекцию и индекс.
- */
-function updateEntity(type, entity) {
+function updateEntity(collection, entity) {
   if (!entity || !entity.id || !entity.type) {
-    throw new Error('updateEntity requires entity with id and type.');
+    throw new Error('updateEntity(collection, entity): entity must contain id and type.');
   }
-  if (!RuntimeContext.db || !RuntimeContext.byTypeAndId) {
-    throw new Error('Indexes not initialized. Call setCurrentDB + buildIndexes first.');
+  if (!RuntimeContext.db || !RuntimeContext.byCollectionAndId) {
+    throw new Error('Indexes are not initialized. Call setCurrentDB() and buildIndexes() first.');
   }
 
-  const collection = RuntimeContext.db[type];
-  if (!collection) throw new Error(`Unknown collection: ${type}`);
+  const arr = RuntimeContext.db[collection];
+  const idxMap = RuntimeContext.byCollectionAndId[collection];
+  if (!arr || !idxMap) throw new Error(`Unknown DB collection: ${collection}`);
 
-  const typeIndex = RuntimeContext.byTypeAndId[type] || {};
-  const existingPos = typeIndex[entity.id];
-
-  if (existingPos == null) {
-    collection.push(entity);
-    typeIndex[entity.id] = collection.length - 1;
+  const existingIdx = idxMap[entity.id];
+  if (existingIdx == null) {
+    arr.push(entity);
+    idxMap[entity.id] = arr.length - 1;
   } else {
-    collection[existingPos] = entity;
+    arr[existingIdx] = entity;
   }
-
-  RuntimeContext.byTypeAndId[type] = typeIndex;
 }
 
-/** ---------- PART 3. ORDERS ---------- */
+/** -------------------- PART 3. ORDERS -------------------- */
 
 function parseOrders(db) {
   return (db.orders || []).filter((o) => o.type === 'Order');
 }
 
+/**
+ * Единая схема приказа:
+ * {
+ *   id, type:'Order', playerId, phase, action,
+ *   payload:{...},
+ *   clientValidation?, serverValidation?, status?
+ * }
+ */
 function validateOrderSchema(order) {
   if (!order || typeof order !== 'object') return false;
-  if (!order.id || !order.type || !order.playerId) return false;
+  if (!order.id || !order.type || !order.playerId || !order.phase || !order.action) return false;
   if (order.type !== 'Order') return false;
-  if (!order.phase || PHASES.indexOf(order.phase) === -1) return false;
-  if (!order.action) return false;
+  if (PHASES.indexOf(order.phase) === -1) return false;
+  if (!order.payload || typeof order.payload !== 'object') return false;
   return true;
 }
 
 function validateOrderGameRules(order, db) {
-  // Общие проверки.
-  const player = db.players.find((p) => p.id === order.playerId);
+  const payload = getOrderPayload(order);
+
+  const player = getById('players', order.playerId);
   if (!player) return { ok: false, reason: `Unknown player: ${order.playerId}` };
 
-  // Проверки по action.
   if (order.action === 'MOVE_UNIT') {
-    const unit = db.units.find((u) => u.id === order.unitId);
-    if (!unit) return { ok: false, reason: `Unit not found: ${order.unitId}` };
+    const unit = getById('units', payload.unitId);
+    if (!unit) return { ok: false, reason: `Unit not found: ${payload.unitId}` };
     if (unit.playerId !== order.playerId) return { ok: false, reason: 'Unit does not belong to player' };
-    if (!order.toTileId) return { ok: false, reason: 'toTileId is required' };
 
-    const toTile = db.tiles.find((t) => t.id === order.toTileId);
-    if (!toTile) return { ok: false, reason: `Tile not found: ${order.toTileId}` };
+    const toTile = getById('tiles', payload.toTileId);
+    if (!toTile) return { ok: false, reason: `Tile not found: ${payload.toTileId}` };
 
     if ((unit.movesLeft || 0) < 1) return { ok: false, reason: 'Unit has no movement points' };
+    if (toTile.isWater && !unit.canEmbark) return { ok: false, reason: 'Unit cannot enter water tile' };
 
-    if (toTile.isWater && !unit.canEmbark) {
-      return { ok: false, reason: 'Unit cannot move to water tile' };
-    }
-  }
-
-  if (order.action === 'PLACE_DISTRICT') {
-    const city = db.cities.find((c) => c.id === order.cityId);
-    if (!city) return { ok: false, reason: `City not found: ${order.cityId}` };
-    if (city.playerId !== order.playerId) return { ok: false, reason: 'City does not belong to player' };
-
-    const tile = db.tiles.find((t) => t.id === order.tileId);
-    if (!tile) return { ok: false, reason: `Tile not found: ${order.tileId}` };
-
-    const districtType = order.districtType || 'CAMPUS';
-    const allowedTerrains = TERRAIN_ALLOWED_FOR_DISTRICT[districtType] || [];
-    if (allowedTerrains.length && allowedTerrains.indexOf(tile.terrain) === -1) {
-      return { ok: false, reason: `Terrain ${tile.terrain} not allowed for ${districtType}` };
-    }
-
-    const occupiedByDistrict = db.districts.some((d) => d.tileId === tile.id);
-    const occupiedByCity = db.cities.some((c) => c.tileId === tile.id);
-    if (occupiedByDistrict || occupiedByCity) {
-      return { ok: false, reason: 'Tile is already occupied' };
-    }
+    const occupied = db.units.some((u) => u.id !== unit.id && u.tileId === toTile.id);
+    if (occupied) return { ok: false, reason: 'Destination tile occupied by unit' };
   }
 
   if (order.action === 'SET_CITY_PRODUCTION') {
-    const city = db.cities.find((c) => c.id === order.cityId);
-    if (!city) return { ok: false, reason: `City not found: ${order.cityId}` };
+    const city = getById('cities', payload.cityId);
+    if (!city) return { ok: false, reason: `City not found: ${payload.cityId}` };
     if (city.playerId !== order.playerId) return { ok: false, reason: 'City does not belong to player' };
-    if (!order.productionType) return { ok: false, reason: 'productionType is required' };
+    if (!payload.productionType) return { ok: false, reason: 'payload.productionType is required' };
+  }
+
+  if (order.action === 'PLACE_DISTRICT') {
+    const districtCheck = validateDistrictPlacement(order, db);
+    if (!districtCheck.ok) return districtCheck;
   }
 
   return { ok: true };
+}
+
+function validateDistrictPlacement(order, db) {
+  const payload = getOrderPayload(order);
+
+  const city = getById('cities', payload.cityId);
+  if (!city) return { ok: false, reason: `City not found: ${payload.cityId}` };
+  if (city.playerId !== order.playerId) return { ok: false, reason: 'City does not belong to player' };
+
+  const tile = getById('tiles', payload.tileId);
+  if (!tile) return { ok: false, reason: `Tile not found: ${payload.tileId}` };
+
+  const districtType = payload.districtType || 'CAMPUS';
+  const allowedTerrains = TERRAIN_ALLOWED_FOR_DISTRICT[districtType] || [];
+  if (allowedTerrains.length > 0 && allowedTerrains.indexOf(tile.terrain) === -1) {
+    return { ok: false, reason: `Terrain ${tile.terrain} not allowed for ${districtType}` };
+  }
+
+  // ownership: либо tile.ownerPlayerId совпадает, либо owner не задан (нейтральная клетка для MVP).
+  if (tile.ownerPlayerId && tile.ownerPlayerId !== order.playerId) {
+    return { ok: false, reason: 'Tile belongs to another player' };
+  }
+
+  // radius check (по city.tileId и tile coordinates x,y).
+  if (!isTileInCityRadius(city, tile, db, 3)) {
+    return { ok: false, reason: 'Tile is out of city working radius' };
+  }
+
+  if (tile.cityId || tile.districtId || tile.buildingId || tile.improvementId || tile.wonderId) {
+    return { ok: false, reason: 'Tile is already occupied by another object' };
+  }
+
+  const hasDistrictOnTile = db.districts.some((d) => d.tileId === tile.id);
+  if (hasDistrictOnTile) return { ok: false, reason: 'Tile already has district' };
+
+  // Ограничение 1 districtType на город (MVP правило).
+  const sameTypeInCity = db.districts.some((d) => d.cityId === city.id && d.districtType === districtType);
+  if (sameTypeInCity) {
+    return { ok: false, reason: `${districtType} already exists in city ${city.id}` };
+  }
+
+  // Конфликт с уже принятыми приказами на этот же tile в текущем резолве.
+  const queuedConflict = db.orders.some((o) => {
+    if (o.id === order.id || o.type !== 'Order' || o.action !== 'PLACE_DISTRICT') return false;
+    const p = getOrderPayload(o);
+    return p.tileId === payload.tileId;
+  });
+  if (queuedConflict) return { ok: false, reason: 'Another district order targets this tile' };
+
+  return { ok: true };
+}
+
+function isTileInCityRadius(city, targetTile, db, radius) {
+  if (radius == null) radius = 3;
+  const cityTile = getById('tiles', city.tileId);
+
+  // Если нет координат, fallback на простую проверку cityId/ownerPlayerId.
+  if (!cityTile || cityTile.x == null || cityTile.y == null || targetTile.x == null || targetTile.y == null) {
+    if (targetTile.cityId && targetTile.cityId === city.id) return true;
+    if (targetTile.ownerPlayerId && targetTile.ownerPlayerId === city.playerId) return true;
+    return false;
+  }
+
+  const dx = Math.abs(Number(cityTile.x) - Number(targetTile.x));
+  const dy = Math.abs(Number(cityTile.y) - Number(targetTile.y));
+  return Math.max(dx, dy) <= radius;
 }
 
 function enqueueOrders(db) {
@@ -337,23 +368,29 @@ function enqueueOrders(db) {
     const order = rawOrders[i];
 
     if (!validateOrderSchema(order)) {
-      addReport(order.playerId || 'UNKNOWN', `Order ${order.id || 'NO_ID'} rejected: invalid schema`);
+      order.status = 'REJECTED';
+      order.serverValidation = { ok: false, reason: 'Invalid schema' };
+      addReport(db, order.playerId || 'UNKNOWN', `Order ${order.id || 'NO_ID'} rejected: invalid schema`);
       continue;
     }
 
     const validation = validateOrderGameRules(order, db);
     if (!validation.ok) {
-      addReport(order.playerId, `Order ${order.id} rejected: ${validation.reason}`);
+      order.status = 'REJECTED';
+      order.serverValidation = validation;
+      addReport(db, order.playerId, `Order ${order.id} rejected: ${validation.reason}`);
       continue;
     }
 
+    order.status = 'ACCEPTED';
+    order.serverValidation = { ok: true, reason: 'Accepted' };
     accepted.push(order);
   }
 
   return accepted;
 }
 
-/** ---------- PART 4. RESOLVE TURN ---------- */
+/** -------------------- PART 4. RESOLVE TURN -------------------- */
 
 function resolveTurn() {
   const db = loadDB();
@@ -368,74 +405,59 @@ function resolveTurn() {
   applyCombatPhase(db, phaseOrders.COMBAT || []);
   applyEconomyPhase(db, phaseOrders.ECONOMY || []);
 
-  // Генерация публичного summary.
-  addPublicReport(`Turn resolved. Orders accepted: ${acceptedOrders.length}`);
+  addPublicReport(db, `Turn resolved. Accepted orders: ${acceptedOrders.length}`);
 
-  // Очистка очереди приказов после резолва.
+  // Очищаем очередь приказов после полного резолва.
   db.orders = [];
 
-  // Увеличение хода.
-  incrementTurn(db);
+  // Подготавливаем move pool на следующий planning-turn (предсказуемо для клиента).
+  refreshUnitMovementPoolForNextTurn(db);
 
-  // Пересборка индексов перед сохранением.
+  incrementTurn(db);
   buildIndexes(db);
   saveDB(db);
 }
 
 function splitOrdersByPhase(orders) {
   const out = { CITY: [], UNIT: [], COMBAT: [], ECONOMY: [] };
-  orders.forEach((o) => out[o.phase].push(o));
+  for (let i = 0; i < orders.length; i++) {
+    out[orders[i].phase].push(orders[i]);
+  }
   return out;
 }
 
 function incrementTurn(db) {
-  let turnMeta = db.meta.find((m) => m.id === 'META_TURN');
+  let turnMeta = (db.meta || []).find((m) => m.id === 'META_TURN');
   if (!turnMeta) {
     turnMeta = { id: 'META_TURN', type: 'Meta', turn: 1, updatedAt: new Date().toISOString() };
     db.meta.push(turnMeta);
   } else {
-    turnMeta.turn = (turnMeta.turn || 0) + 1;
+    turnMeta.turn = Number(turnMeta.turn || 0) + 1;
     turnMeta.updatedAt = new Date().toISOString();
   }
 }
 
-/** ---------- PART 5. GAME LOGIC ---------- */
+/** -------------------- PART 5. GAME LOGIC -------------------- */
 
 function applyCityPhase(db, cityOrders) {
-  // 1) Приказы городов.
-  cityOrders.forEach((order) => {
-    if (order.action === 'PLACE_DISTRICT') {
-      executePlaceDistrict(order, db);
-    }
+  for (let i = 0; i < cityOrders.length; i++) {
+    const order = cityOrders[i];
+    if (order.action === 'PLACE_DISTRICT') executePlaceDistrict(order, db);
+    if (order.action === 'SET_CITY_PRODUCTION') executeSetCityProduction(order, db);
+  }
 
-    if (order.action === 'SET_CITY_PRODUCTION') {
-      const city = getById('cities', order.cityId);
-      if (!city) return;
-      city.productionQueue = city.productionQueue || [];
-      city.productionQueue[0] = {
-        type: order.productionType,
-        cost: Number(order.cost || 40),
-        progress: Number(order.progress || 0),
-      };
-      updateEntity('cities', city);
-      addReport(order.playerId, `City ${city.id} set production: ${order.productionType}`);
-    }
-  });
-
-  // 2) Естественная фаза роста/производства всех городов.
+  // Естественный рост/производство городов.
   db.cities.forEach((city) => {
-    // Рост населения.
     const foodYield = Number(city.foodYield || 2);
     city.foodStorage = Number(city.foodStorage || 0) + foodYield;
-    const foodRequired = Number(city.foodToGrow || Math.max(10, (city.population || 1) * 8));
 
+    const foodRequired = Number(city.foodToGrow || Math.max(10, Number(city.population || 1) * 8));
     if (city.foodStorage >= foodRequired) {
       city.foodStorage -= foodRequired;
       city.population = Number(city.population || 1) + 1;
-      addReport(city.playerId, `City ${city.id} grew to population ${city.population}`);
+      addReport(db, city.playerId, `City ${city.id} grew to population ${city.population}`);
     }
 
-    // Производство.
     const prodYield = Number(city.productionYield || 2);
     city.productionQueue = city.productionQueue || [];
     if (city.productionQueue.length > 0) {
@@ -443,7 +465,7 @@ function applyCityPhase(db, cityOrders) {
       const targetCost = Number(city.productionQueue[0].cost || 40);
       if (city.productionQueue[0].progress >= targetCost) {
         const completed = city.productionQueue.shift();
-        addReport(city.playerId, `City ${city.id} completed ${completed.type}`);
+        addReport(db, city.playerId, `City ${city.id} completed ${completed.type}`);
       }
     }
 
@@ -451,32 +473,45 @@ function applyCityPhase(db, cityOrders) {
   });
 }
 
+function executeSetCityProduction(order, db) {
+  const payload = getOrderPayload(order);
+  const city = getById('cities', payload.cityId);
+  if (!city) return;
+
+  city.productionQueue = city.productionQueue || [];
+  city.productionQueue[0] = {
+    type: payload.productionType,
+    cost: Number(payload.cost || 40),
+    progress: Number(payload.progress || 0),
+  };
+
+  updateEntity('cities', city);
+  addReport(db, order.playerId, `City ${city.id} set production: ${payload.productionType}`);
+}
+
 function applyUnitPhase(db, unitOrders) {
-  // Сначала восстанавливаем movement points в начале unit phase.
+  // ВАЖНО: без скрытого reset moves в начале фазы.
+  // movesLeft должен быть уже известен клиенту из worldBase.
+  for (let i = 0; i < unitOrders.length; i++) {
+    if (unitOrders[i].action === 'MOVE_UNIT') {
+      executeMoveUnit(unitOrders[i], db);
+    }
+  }
+}
+
+function refreshUnitMovementPoolForNextTurn(db) {
   db.units.forEach((unit) => {
     unit.movesLeft = Number(unit.maxMoves || 2);
     updateEntity('units', unit);
   });
-
-  unitOrders.forEach((order) => {
-    if (order.action === 'MOVE_UNIT') {
-      executeMoveUnit(order, db);
-    }
-  });
 }
 
 function applyCombatPhase(db, combatOrders) {
-  // Минимальная поддержка: логируем приказы боя, полноценный бой можно расширять.
-  combatOrders.forEach((order) => {
-    addReport(order.playerId, `Combat order accepted: ${order.id}`);
-  });
+  combatOrders.forEach((order) => addReport(db, order.playerId, `Combat order accepted: ${order.id}`));
 }
 
 function applyEconomyPhase(db, economyOrders) {
-  // Минимальная поддержка экономики: обработка приказов + доход золота.
-  economyOrders.forEach((order) => {
-    addReport(order.playerId, `Economy order processed: ${order.id}`);
-  });
+  economyOrders.forEach((order) => addReport(db, order.playerId, `Economy order processed: ${order.id}`));
 
   db.players.forEach((player) => {
     player.gold = Number(player.gold || 0) + Number(player.goldPerTurn || 5);
@@ -485,45 +520,45 @@ function applyEconomyPhase(db, economyOrders) {
 }
 
 function executeMoveUnit(order, db) {
-  const unit = getById('units', order.unitId);
-  if (!unit) return;
-
-  const tile = getById('tiles', order.toTileId);
-  if (!tile) return;
+  const payload = getOrderPayload(order);
+  const unit = getById('units', payload.unitId);
+  const targetTile = getById('tiles', payload.toTileId);
+  if (!unit || !targetTile) return;
 
   if ((unit.movesLeft || 0) < 1) {
-    addReport(order.playerId, `Move failed for ${unit.id}: no movement points`);
+    addReport(db, order.playerId, `Move failed for ${unit.id}: no movement points`);
     return;
   }
 
-  const occupied = db.units.some((u) => u.id !== unit.id && u.tileId === tile.id);
+  const occupied = db.units.some((u) => u.id !== unit.id && u.tileId === targetTile.id);
   if (occupied) {
-    addReport(order.playerId, `Move failed for ${unit.id}: destination occupied`);
+    addReport(db, order.playerId, `Move failed for ${unit.id}: destination occupied`);
     return;
   }
 
-  unit.tileId = tile.id;
+  unit.tileId = targetTile.id;
   unit.movesLeft = Number(unit.movesLeft || 0) - 1;
   updateEntity('units', unit);
-  addReport(order.playerId, `Unit ${unit.id} moved to ${tile.id}`);
+
+  addReport(db, order.playerId, `Unit ${unit.id} moved to ${targetTile.id}`);
 }
 
 function executePlaceDistrict(order, db) {
-  const city = getById('cities', order.cityId);
-  const tile = getById('tiles', order.tileId);
+  const payload = getOrderPayload(order);
+
+  const city = getById('cities', payload.cityId);
+  const tile = getById('tiles', payload.tileId);
   if (!city || !tile) return;
 
-  const districtType = order.districtType || 'CAMPUS';
-  const districtId = `DISTRICT_${city.id}_${districtType}_${tile.id}`;
-
-  const validation = validateOrderGameRules(order, db);
+  const validation = validateDistrictPlacement(order, db);
   if (!validation.ok) {
-    addReport(order.playerId, `District placement failed: ${validation.reason}`);
+    addReport(db, order.playerId, `District placement failed: ${validation.reason}`);
     return;
   }
 
+  const districtType = payload.districtType || 'CAMPUS';
   const district = {
-    id: districtId,
+    id: `DISTRICT_${city.id}_${districtType}_${tile.id}`,
     type: 'District',
     cityId: city.id,
     tileId: tile.id,
@@ -533,21 +568,19 @@ function executePlaceDistrict(order, db) {
   };
 
   updateEntity('districts', district);
-  addReport(order.playerId, `District ${districtType} placed on ${tile.id}`);
+
+  // Синхронизируем tile occupancy.
+  tile.districtId = district.id;
+  tile.cityId = tile.cityId || city.id;
+  tile.ownerPlayerId = tile.ownerPlayerId || city.playerId;
+  updateEntity('tiles', tile);
+
+  addReport(db, order.playerId, `District ${districtType} placed on ${tile.id}`);
 }
 
-function currentTurn(db) {
-  const metaTurn = db.meta.find((m) => m.id === 'META_TURN');
-  return metaTurn ? Number(metaTurn.turn || 0) : 0;
-}
+/** -------------------- PART 6. REPORTS -------------------- */
 
-/** ---------- PART 6. REPORTS ---------- */
-
-function addReport(playerId, message) {
-  if (!RuntimeContext.db) {
-    throw new Error('Runtime DB is not initialized.');
-  }
-
+function addReport(db, playerId, message) {
   const report = {
     id: `REPORT_${new Date().getTime()}_${Math.floor(Math.random() * 100000)}`,
     type: 'Report',
@@ -555,17 +588,12 @@ function addReport(playerId, message) {
     visibility: 'PRIVATE',
     message: message,
     createdAt: new Date().toISOString(),
-    turn: currentTurn(RuntimeContext.db),
+    turn: currentTurn(db),
   };
-
-  RuntimeContext.db.reports.push(report);
+  db.reports.push(report);
 }
 
-function addPublicReport(message) {
-  if (!RuntimeContext.db) {
-    throw new Error('Runtime DB is not initialized.');
-  }
-
+function addPublicReport(db, message) {
   const report = {
     id: `REPORT_PUBLIC_${new Date().getTime()}_${Math.floor(Math.random() * 100000)}`,
     type: 'Report',
@@ -573,88 +601,110 @@ function addPublicReport(message) {
     visibility: 'PUBLIC',
     message: message,
     createdAt: new Date().toISOString(),
-    turn: currentTurn(RuntimeContext.db),
+    turn: currentTurn(db),
   };
-
-  RuntimeContext.db.reports.push(report);
+  db.reports.push(report);
 }
 
-/** ---------- PART 7. CLIENT LOGIC ---------- */
+/** -------------------- PART 7. CLIENT LOGIC -------------------- */
 
 /**
- * Локальная проверка на клиенте.
- * state: { worldBase, rules, ordersDraft }
+ * Нормализуем клиентский state к одной модели:
+ * input: { worldBase, ordersDraft }
+ * output: db-like объект (meta/rules/players/...)
  */
-function validateOrderLocally(order, state) {
-  const projected = rebuildProjectedState(state.worldBase, state.ordersDraft || []);
+function normalizeClientState(stateEnvelope) {
+  if (!stateEnvelope || !stateEnvelope.worldBase) {
+    throw new Error('Client state must contain worldBase.');
+  }
+
+  const worldBase = deepClone(stateEnvelope.worldBase);
+  worldBase.ordersDraft = deepClone(stateEnvelope.ordersDraft || []);
+  return worldBase;
+}
+
+function validateOrderLocally(order, stateEnvelope) {
+  const normalized = normalizeClientState(stateEnvelope);
+  const projected = rebuildProjectedState(normalized, normalized.ordersDraft || []);
 
   if (!validateOrderSchema(order)) {
     return { ok: false, reason: 'Invalid schema' };
   }
 
-  // Используем те же game-rules правила, но на projected state.
+  // Для локальной проверки используем тот же набор game-rules на projected state.
+  setCurrentDB(projected);
+  buildIndexes(projected);
+
   const validation = validateOrderGameRules(order, projected);
-  return validation.ok ? { ok: true } : validation;
+  order.clientValidation = validation;
+  order.status = validation.ok ? 'DRAFT_VALID' : 'DRAFT_INVALID';
+
+  return validation;
 }
 
-/**
- * Применяет preview одного приказа поверх переданного state.
- * Возвращает новый state (immutability-friendly).
- */
-function applyOrderPreview(order, state) {
-  const nextState = deepClone(state);
+function applyOrderPreview(order, dbLikeState) {
+  const next = deepClone(dbLikeState);
 
-  const schemaOk = validateOrderSchema(order);
-  if (!schemaOk) return nextState;
+  if (!validateOrderSchema(order)) return next;
 
-  const rulesOk = validateOrderGameRules(order, nextState).ok;
-  if (!rulesOk) return nextState;
+  setCurrentDB(next);
+  buildIndexes(next);
+
+  const validation = validateOrderGameRules(order, next);
+  if (!validation.ok) return next;
+
+  const payload = getOrderPayload(order);
 
   if (order.action === 'MOVE_UNIT') {
-    const unit = nextState.units.find((u) => u.id === order.unitId);
+    const unit = next.units.find((u) => u.id === payload.unitId);
     if (unit) {
-      unit.tileId = order.toTileId;
+      unit.tileId = payload.toTileId;
       unit.movesLeft = Math.max(0, Number(unit.movesLeft || 0) - 1);
     }
   }
 
-  if (order.action === 'PLACE_DISTRICT') {
-    nextState.districts.push({
-      id: `PREVIEW_DISTRICT_${order.cityId}_${order.districtType || 'CAMPUS'}_${order.tileId}`,
-      type: 'District',
-      cityId: order.cityId,
-      tileId: order.tileId,
-      districtType: order.districtType || 'CAMPUS',
-      playerId: order.playerId,
-      isPreview: true,
-    });
-  }
-
   if (order.action === 'SET_CITY_PRODUCTION') {
-    const city = nextState.cities.find((c) => c.id === order.cityId);
+    const city = next.cities.find((c) => c.id === payload.cityId);
     if (city) {
       city.productionQueue = city.productionQueue || [];
       city.productionQueue[0] = {
-        type: order.productionType,
-        cost: Number(order.cost || 40),
-        progress: Number(order.progress || 0),
+        type: payload.productionType,
+        cost: Number(payload.cost || 40),
+        progress: Number(payload.progress || 0),
       };
     }
   }
 
-  return nextState;
+  if (order.action === 'PLACE_DISTRICT') {
+    const districtType = payload.districtType || 'CAMPUS';
+    const previewDistrict = {
+      id: `PREVIEW_DISTRICT_${payload.cityId}_${districtType}_${payload.tileId}`,
+      type: 'District',
+      cityId: payload.cityId,
+      tileId: payload.tileId,
+      districtType: districtType,
+      playerId: order.playerId,
+      isPreview: true,
+    };
+
+    next.districts.push(previewDistrict);
+
+    const tile = next.tiles.find((t) => t.id === payload.tileId);
+    if (tile) {
+      tile.districtId = previewDistrict.id;
+      tile.ownerPlayerId = tile.ownerPlayerId || order.playerId;
+    }
+  }
+
+  return next;
 }
 
-/**
- * Формирует projected state:
- * effectiveState = worldBase + ordersDraft
- */
-function rebuildProjectedState(world, orders) {
-  let projected = deepClone(world);
-  const draftOrders = orders || [];
+function rebuildProjectedState(worldBase, ordersDraft) {
+  let projected = deepClone(worldBase);
+  const orders = ordersDraft || [];
 
-  for (let i = 0; i < draftOrders.length; i++) {
-    projected = applyOrderPreview(draftOrders[i], projected);
+  for (let i = 0; i < orders.length; i++) {
+    projected = applyOrderPreview(orders[i], projected);
   }
 
   return projected;
