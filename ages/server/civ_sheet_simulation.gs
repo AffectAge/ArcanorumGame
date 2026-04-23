@@ -709,3 +709,258 @@ function rebuildProjectedState(worldBase, ordersDraft) {
 
   return projected;
 }
+
+/** -------------------- TEST/BOOTSTRAP HELPERS -------------------- */
+
+/**
+ * Полная очистка NR_DB (все ячейки в named range).
+ */
+function clearDB() {
+  const range = SpreadsheetApp.getActive().getRangeByName(NR_DB_NAME);
+  if (!range) throw new Error('Named range NR_DB not found.');
+
+  const rows = range.getNumRows();
+  const cols = range.getNumColumns();
+  const empty = Array.from({ length: rows }, () => Array(cols).fill(''));
+  range.setValues(empty);
+}
+
+/**
+ * Инициализация пустой игры с базовыми meta/rules.
+ */
+function initGame() {
+  const db = {
+    meta: [
+      {
+        id: 'META_TURN',
+        type: 'Meta',
+        turn: 1,
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: 'META_GAME',
+        type: 'Meta',
+        gameState: 'RUNNING',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    rules: [
+      {
+        id: 'RULES_CORE',
+        type: 'Rule',
+        cityGrowthBaseFood: 10,
+        cityProductionBaseCost: 40,
+        districtPlacementRadius: 3,
+        unitDefaultMaxMoves: 2,
+      },
+    ],
+    players: [],
+    cities: [],
+    units: [],
+    tiles: [],
+    districts: [],
+    buildings: [],
+    orders: [],
+    reports: [],
+    indexes: [],
+  };
+
+  setCurrentDB(db);
+  buildIndexes(db);
+  writeDB(db);
+}
+
+/**
+ * Наполняет БД минимальным сценарным состоянием для ручного теста.
+ */
+function seedTestScenario() {
+  const nowIso = new Date().toISOString();
+
+  const db = {
+    meta: [
+      { id: 'META_TURN', type: 'Meta', turn: 1, updatedAt: nowIso },
+      { id: 'META_GAME', type: 'Meta', gameState: 'RUNNING', createdAt: nowIso },
+    ],
+    rules: [
+      {
+        id: 'RULES_CORE',
+        type: 'Rule',
+        cityGrowthBaseFood: 10,
+        cityProductionBaseCost: 40,
+        districtPlacementRadius: 3,
+        unitDefaultMaxMoves: 2,
+      },
+    ],
+    players: [
+      { id: 'P1', type: 'Player', name: 'Rome', gold: 50, goldPerTurn: 5 },
+      { id: 'P2', type: 'Player', name: 'Egypt', gold: 50, goldPerTurn: 5 },
+    ],
+    cities: [
+      {
+        id: 'CITY_ROME',
+        type: 'City',
+        playerId: 'P1',
+        tileId: 'T_0_0',
+        population: 2,
+        foodStorage: 4,
+        foodYield: 3,
+        productionYield: 3,
+        productionQueue: [],
+      },
+      {
+        id: 'CITY_MEMPHIS',
+        type: 'City',
+        playerId: 'P2',
+        tileId: 'T_4_4',
+        population: 2,
+        foodStorage: 4,
+        foodYield: 3,
+        productionYield: 3,
+        productionQueue: [],
+      },
+    ],
+    units: [
+      {
+        id: 'UNIT_P1_WARRIOR_1',
+        type: 'Unit',
+        playerId: 'P1',
+        tileId: 'T_0_1',
+        maxMoves: 2,
+        movesLeft: 2,
+        canEmbark: false,
+      },
+      {
+        id: 'UNIT_P2_WARRIOR_1',
+        type: 'Unit',
+        playerId: 'P2',
+        tileId: 'T_4_3',
+        maxMoves: 2,
+        movesLeft: 2,
+        canEmbark: false,
+      },
+    ],
+    tiles: buildGridTilesForTest(),
+    districts: [],
+    buildings: [],
+    orders: [],
+    reports: [
+      {
+        id: 'REPORT_INIT_1',
+        type: 'Report',
+        playerId: 'ALL',
+        visibility: 'PUBLIC',
+        message: 'Test scenario seeded.',
+        createdAt: nowIso,
+        turn: 1,
+      },
+    ],
+    indexes: [],
+  };
+
+  // Проставляем связь cityId/owner на стартовых city tiles.
+  const t00 = db.tiles.find((t) => t.id === 'T_0_0');
+  if (t00) {
+    t00.cityId = 'CITY_ROME';
+    t00.ownerPlayerId = 'P1';
+  }
+  const t44 = db.tiles.find((t) => t.id === 'T_4_4');
+  if (t44) {
+    t44.cityId = 'CITY_MEMPHIS';
+    t44.ownerPlayerId = 'P2';
+  }
+
+  // Ближайшие tiles игрокам для district placement тестов.
+  const t10 = db.tiles.find((t) => t.id === 'T_1_0');
+  if (t10) t10.ownerPlayerId = 'P1';
+
+  const t34 = db.tiles.find((t) => t.id === 'T_3_4');
+  if (t34) t34.ownerPlayerId = 'P2';
+
+  setCurrentDB(db);
+  buildIndexes(db);
+  writeDB(db);
+}
+
+function buildGridTilesForTest() {
+  const tiles = [];
+  for (let x = 0; x < 5; x++) {
+    for (let y = 0; y < 5; y++) {
+      tiles.push({
+        id: `T_${x}_${y}`,
+        type: 'Tile',
+        x: x,
+        y: y,
+        terrain: 'PLAINS',
+        isWater: false,
+      });
+    }
+  }
+  return tiles;
+}
+
+/**
+ * Добавляет тестовые приказы в очередь ORDERS.
+ * Использует новую схему приказа с payload.
+ */
+function addTestOrders() {
+  const db = loadDB();
+  setCurrentDB(db);
+  buildIndexes(db);
+
+  const turn = currentTurn(db);
+  const ts = new Date().getTime();
+
+  const ordersToAdd = [
+    {
+      id: `ORD_${turn}_P1_CITY_DISTRICT_${ts}`,
+      type: 'Order',
+      playerId: 'P1',
+      phase: 'CITY',
+      action: 'PLACE_DISTRICT',
+      payload: {
+        cityId: 'CITY_ROME',
+        tileId: 'T_1_0',
+        districtType: 'CAMPUS',
+      },
+      status: 'DRAFT',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: `ORD_${turn}_P1_UNIT_MOVE_${ts}`,
+      type: 'Order',
+      playerId: 'P1',
+      phase: 'UNIT',
+      action: 'MOVE_UNIT',
+      payload: {
+        unitId: 'UNIT_P1_WARRIOR_1',
+        toTileId: 'T_1_1',
+      },
+      status: 'DRAFT',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: `ORD_${turn}_P2_CITY_PROD_${ts}`,
+      type: 'Order',
+      playerId: 'P2',
+      phase: 'CITY',
+      action: 'SET_CITY_PRODUCTION',
+      payload: {
+        cityId: 'CITY_MEMPHIS',
+        productionType: 'MONUMENT',
+        cost: 40,
+        progress: 0,
+      },
+      status: 'DRAFT',
+      createdAt: new Date().toISOString(),
+    },
+  ];
+
+  for (let i = 0; i < ordersToAdd.length; i++) {
+    if (validateOrderSchema(ordersToAdd[i])) {
+      db.orders.push(ordersToAdd[i]);
+    }
+  }
+
+  buildIndexes(db);
+  writeDB(db);
+}
